@@ -324,6 +324,44 @@ public class GuideParsingTests
         Assert.Equal((0, 3, "Behind the scenes"), (ep.Season, ep.Episode, ep.Title));
         Assert.Equal(new DateTime(2015, 5, 1, 0, 0, 0, DateTimeKind.Utc), ep.AirDate);
     }
+
+    [Fact]
+    public void TmdbSeasonsSentWithTheShowAreParsedInOrder()
+    {
+        // /tv/{id}?append_to_response=season/2,season/1,season/9 (season 9 doesn't exist, so TMDb leaves it out).
+        const string Json = """
+            {"name":"Show","seasons":[],
+             "season/1":{"episodes":[{"season_number":1,"episode_number":1,"name":"One","air_date":"2015-05-01"}]},
+             "season/2":{"episodes":[{"season_number":2,"episode_number":1,"name":"Two","air_date":"2016-05-01"},
+                                     {"season_number":2,"episode_number":2,"name":"Three","air_date":null}]}}
+            """;
+
+        var eps = GuideClient.ParseTmdbAppendedSeasons(Json, [2, 1, 9]);
+
+        Assert.Equal(["Two", "Three", "One"], eps.Select(e => e.Title));
+        Assert.Null(eps[1].AirDate);
+    }
+
+    [Fact]
+    public void CacheFileSurvivesARoundTrip()
+    {
+        var file = new GuideClient.CacheFile
+        {
+            Guides = { ["1|||tmdb"] = new GuideClient.CachedGuide { Fetched = new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc), Guide = new EpisodeGuide("TMDb", [new GuideEpisode(1, 2, "Ep", null)]) } },
+            Collections = { ["10"] = new GuideClient.CachedCollection { Fetched = DateTime.UtcNow, Collection = new FilmCollection("Saga", [new CollectionPart(5, "Part", null)]) } },
+            TvmazeIds = { ["imdb=tt1"] = "42", ["thetvdb=7"] = null },
+        };
+
+        var back = System.Text.Json.JsonSerializer.Deserialize<GuideClient.CacheFile>(System.Text.Json.JsonSerializer.Serialize(file))!;
+
+        var guide = back.Guides["1|||tmdb"];
+        Assert.Equal(file.Guides["1|||tmdb"].Fetched, guide.Fetched);
+        Assert.Equal("TMDb", guide.Guide!.Source);
+        Assert.Equal(new GuideEpisode(1, 2, "Ep", null), guide.Guide.Episodes.Single());
+        Assert.Equal("Part", back.Collections["10"].Collection!.Parts.Single().Title);
+        Assert.Equal("42", back.TvmazeIds["imdb=tt1"]);
+        Assert.Null(back.TvmazeIds["thetvdb=7"]);
+    }
 }
 
 public class FilmTests

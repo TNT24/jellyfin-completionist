@@ -135,6 +135,8 @@ public sealed class CompletionistScanner
         }
         finally
         {
+            // Even after a failed or cancelled check, keep what was fetched so the next one doesn't fetch it again.
+            _guides.SaveCache();
             _runLock.Release();
         }
     }

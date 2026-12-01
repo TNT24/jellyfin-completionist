@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -9,7 +10,9 @@ using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Net;
+using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.Completionist.Scanning;
 
@@ -38,7 +41,8 @@ public sealed record FilmCollection(string Name, IReadOnlyList<CollectionPart> P
 
 /// <summary>
 /// Fetches episode lists from TMDb (when an API key is set) and TVmaze (free, no key), and film
-/// collections from TMDb. Results are cached in memory, so checks after every library scan don't hit the APIs again.
+/// collections from TMDb. Results are cached, in memory and on disk (so a server restart doesn't mean fetching
+/// everything again), and checks after every library scan rarely hit the APIs.
 /// </summary>
 public sealed class GuideClient
 {
@@ -46,23 +50,39 @@ public sealed class GuideClient
     private static readonly TimeSpan EndedCacheTime = TimeSpan.FromDays(7);
     private static readonly TimeSpan CollectionCacheTime = TimeSpan.FromDays(3);
 
-    // TVmaze allows 20 calls per 10 seconds; TMDb about 40 per second. One gap for both keeps it simple.
-    private static readonly TimeSpan RequestGap = TimeSpan.FromMilliseconds(550);
+    // TMDb asks for at most about 40 requests a second; TVmaze 20 per 10 seconds. Each gets its own pace, so a check
+    // with a TMDb key isn't slowed to TVmaze's.
+    private static readonly TimeSpan TmdbGap = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan TvmazeGap = TimeSpan.FromMilliseconds(550);
+
+    // TMDb returns up to 20 extra parts (here, seasons) with one request.
+    private const int TmdbSeasonsPerRequest = 20;
+
+    private static readonly JsonSerializerOptions CacheJson = new() { WriteIndented = false };
 
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly ILogger<GuideClient> _logger;
+    private readonly string _cachePath;
     private readonly ConcurrentDictionary<string, (DateTime Fetched, EpisodeGuide? Guide)> _cache = new();
     private readonly ConcurrentDictionary<string, (DateTime Fetched, FilmCollection? Collection)> _collections = new();
     private readonly ConcurrentDictionary<string, string?> _tvmazeIds = new();
-    private readonly SemaphoreSlim _throttle = new(1, 1);
-    private DateTime _lastRequest = DateTime.MinValue;
+    private readonly Pacer _tmdbPace = new(TmdbGap);
+    private readonly Pacer _tvmazePace = new(TvmazeGap);
+    private readonly object _diskLock = new();
+    private bool _loaded;
+    private bool _dirty;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="GuideClient"/> class.
     /// </summary>
     /// <param name="httpClientFactory">HTTP client factory.</param>
-    public GuideClient(IHttpClientFactory httpClientFactory)
+    /// <param name="paths">Application paths, for the cache file.</param>
+    /// <param name="logger">Logger.</param>
+    public GuideClient(IHttpClientFactory httpClientFactory, IApplicationPaths paths, ILogger<GuideClient> logger)
     {
         _httpClientFactory = httpClientFactory;
+        _logger = logger;
+        _cachePath = Path.Combine(paths.PluginConfigurationsPath, "Completionist", "guides.json");
     }
 
     /// <summary>Gets or sets a value indicating whether TMDb refused the API key during this run.</summary>
@@ -80,6 +100,7 @@ public sealed class GuideClient
     {
         var useTmdb = !string.IsNullOrWhiteSpace(tmdbApiKey) && !string.IsNullOrEmpty(ids.Tmdb) && !TmdbKeyRejected;
         var cacheKey = string.Join('|', ids.Tmdb, ids.Tvdb, ids.Imdb, useTmdb ? "tmdb" : "tvmaze");
+        EnsureLoaded();
         if (_cache.TryGetValue(cacheKey, out var cached)
             && DateTime.UtcNow - cached.Fetched < (ids.Ended ? EndedCacheTime : ContinuingCacheTime))
         {
@@ -110,6 +131,7 @@ public sealed class GuideClient
         }
 
         _cache[cacheKey] = (DateTime.UtcNow, guide);
+        _dirty = true;
         return guide;
     }
 
@@ -120,6 +142,7 @@ public sealed class GuideClient
     /// <returns>The collection, or null if TMDb doesn't know it.</returns>
     public async Task<FilmCollection?> GetCollectionAsync(string collectionId, string tmdbApiKey, CancellationToken cancellationToken)
     {
+        EnsureLoaded();
         if (_collections.TryGetValue(collectionId, out var cached) && DateTime.UtcNow - cached.Fetched < CollectionCacheTime)
         {
             return cached.Collection;
@@ -129,14 +152,119 @@ public sealed class GuideClient
         var json = await GetJsonAsync(url, token, cancellationToken).ConfigureAwait(false);
         var collection = json is null ? null : ParseTmdbCollection(json);
         _collections[collectionId] = (DateTime.UtcNow, collection);
+        _dirty = true;
         return collection;
     }
 
     /// <summary>Forgets cached episode lists and collections, so the next check fetches everything again.</summary>
     public void ClearCache()
     {
-        _cache.Clear();
-        _collections.Clear();
+        lock (_diskLock)
+        {
+            _cache.Clear();
+            _collections.Clear();
+            _tvmazeIds.Clear();
+            _loaded = true;
+            _dirty = false;
+            try
+            {
+                File.Delete(_cachePath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "Couldn't delete the episode guide cache {Path}", _cachePath);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Writes the cache to disk if it changed, so a server restart doesn't mean fetching every guide again.
+    /// Entries too old to be used are left out.
+    /// </summary>
+    public void SaveCache()
+    {
+        lock (_diskLock)
+        {
+            if (!_dirty)
+            {
+                return;
+            }
+
+            var now = DateTime.UtcNow;
+            var file = new CacheFile
+            {
+                Guides = _cache.Where(kv => now - kv.Value.Fetched < EndedCacheTime)
+                    .ToDictionary(kv => kv.Key, kv => new CachedGuide { Fetched = kv.Value.Fetched, Guide = kv.Value.Guide }),
+                Collections = _collections.Where(kv => now - kv.Value.Fetched < CollectionCacheTime)
+                    .ToDictionary(kv => kv.Key, kv => new CachedCollection { Fetched = kv.Value.Fetched, Collection = kv.Value.Collection }),
+                TvmazeIds = new Dictionary<string, string?>(_tvmazeIds),
+            };
+
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_cachePath)!);
+                var tmp = _cachePath + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(file, CacheJson));
+                File.Move(tmp, _cachePath, true);
+                _dirty = false;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(ex, "Couldn't save the episode guide cache {Path}", _cachePath);
+            }
+        }
+    }
+
+    // Read the saved cache once, the first time it's needed.
+    private void EnsureLoaded()
+    {
+        if (_loaded)
+        {
+            return;
+        }
+
+        lock (_diskLock)
+        {
+            if (_loaded)
+            {
+                return;
+            }
+
+            _loaded = true;
+            try
+            {
+                if (!File.Exists(_cachePath))
+                {
+                    return;
+                }
+
+                var file = JsonSerializer.Deserialize<CacheFile>(File.ReadAllText(_cachePath), CacheJson);
+                if (file is null)
+                {
+                    return;
+                }
+
+                foreach (var (key, g) in file.Guides)
+                {
+                    _cache.TryAdd(key, (g.Fetched, g.Guide));
+                }
+
+                foreach (var (key, c) in file.Collections)
+                {
+                    _collections.TryAdd(key, (c.Fetched, c.Collection));
+                }
+
+                foreach (var (key, id) in file.TvmazeIds)
+                {
+                    _tvmazeIds.TryAdd(key, id);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
+            {
+                // A damaged cache only costs a fresh fetch.
+                _logger.LogWarning(ex, "Couldn't read the episode guide cache {Path}; fetching again", _cachePath);
+            }
+        }
     }
 
     /// <summary>Parses a TMDb collection.</summary>
@@ -190,8 +318,35 @@ public sealed class GuideClient
     internal static List<GuideEpisode> ParseTmdbSeason(string json)
     {
         using var doc = JsonDocument.Parse(json);
+        return ParseTmdbSeason(doc.RootElement);
+    }
+
+    /// <summary>
+    /// Parses the seasons TMDb sent along with a show (append_to_response=season/1,season/2,...), in the order asked for.
+    /// A season TMDb couldn't find is simply missing from the response.
+    /// </summary>
+    /// <param name="json">The /tv/{id}?append_to_response=... response.</param>
+    /// <param name="seasons">The season numbers asked for.</param>
+    /// <returns>The episodes.</returns>
+    internal static List<GuideEpisode> ParseTmdbAppendedSeasons(string json, IEnumerable<int> seasons)
+    {
+        using var doc = JsonDocument.Parse(json);
         var episodes = new List<GuideEpisode>();
-        if (!doc.RootElement.TryGetProperty("episodes", out var list) || list.ValueKind != JsonValueKind.Array)
+        foreach (var season in seasons)
+        {
+            if (doc.RootElement.TryGetProperty("season/" + season.ToString(CultureInfo.InvariantCulture), out var s) && s.ValueKind == JsonValueKind.Object)
+            {
+                episodes.AddRange(ParseTmdbSeason(s));
+            }
+        }
+
+        return episodes;
+    }
+
+    private static List<GuideEpisode> ParseTmdbSeason(JsonElement root)
+    {
+        var episodes = new List<GuideEpisode>();
+        if (!root.TryGetProperty("episodes", out var list) || list.ValueKind != JsonValueKind.Array)
         {
             return episodes;
         }
@@ -218,11 +373,22 @@ public sealed class GuideClient
     private static string? Str(JsonElement e, string name)
         => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    private static (string Url, string? Token) TmdbUrl(string path, string apiKey)
+    private static (string Url, string? Token) TmdbUrl(string path, string apiKey, string? query = null)
     {
         // A v4 read access token is a long JWT and goes in a header; a v3 key is short and goes in the query.
         var isToken = apiKey.Length > 40;
-        var url = "https://api.themoviedb.org/3/" + path + (isToken ? string.Empty : "?api_key=" + Uri.EscapeDataString(apiKey));
+        var parts = new List<string>();
+        if (!string.IsNullOrEmpty(query))
+        {
+            parts.Add(query);
+        }
+
+        if (!isToken)
+        {
+            parts.Add("api_key=" + Uri.EscapeDataString(apiKey));
+        }
+
+        var url = "https://api.themoviedb.org/3/" + path + (parts.Count > 0 ? "?" + string.Join('&', parts) : string.Empty);
         return (url, isToken ? apiKey : null);
     }
 
@@ -243,14 +409,16 @@ public sealed class GuideClient
                 : [];
         }
 
+        // Up to 20 seasons per request, instead of one request each.
         var episodes = new List<GuideEpisode>();
-        foreach (var season in seasons)
+        foreach (var batch in seasons.Chunk(TmdbSeasonsPerRequest))
         {
-            var (seasonUrl, _) = TmdbUrl($"tv/{Uri.EscapeDataString(tmdbId)}/season/{season}", apiKey);
-            var json = await GetJsonAsync(seasonUrl, token, cancellationToken).ConfigureAwait(false);
+            var append = "append_to_response=" + string.Join(',', batch.Select(s => "season/" + s.ToString(CultureInfo.InvariantCulture)));
+            var (url, _) = TmdbUrl($"tv/{Uri.EscapeDataString(tmdbId)}", apiKey, append);
+            var json = await GetJsonAsync(url, token, cancellationToken).ConfigureAwait(false);
             if (json is not null)
             {
-                episodes.AddRange(ParseTmdbSeason(json));
+                episodes.AddRange(ParseTmdbAppendedSeasons(json, batch));
             }
         }
 
@@ -283,6 +451,7 @@ public sealed class GuideClient
                 }
 
                 _tvmazeIds[lookup] = id;
+                _dirty = true;
             }
 
             if (id is not null)
@@ -304,23 +473,10 @@ public sealed class GuideClient
     private async Task<string?> GetJsonAsync(string url, string? bearerToken, CancellationToken cancellationToken)
     {
         var client = _httpClientFactory.CreateClient(NamedClient.Default);
+        var pace = url.StartsWith("https://api.themoviedb.org/", StringComparison.Ordinal) ? _tmdbPace : _tvmazePace;
         for (var attempt = 0; ; attempt++)
         {
-            await _throttle.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                var wait = _lastRequest + RequestGap - DateTime.UtcNow;
-                if (wait > TimeSpan.Zero)
-                {
-                    await Task.Delay(wait, cancellationToken).ConfigureAwait(false);
-                }
-
-                _lastRequest = DateTime.UtcNow;
-            }
-            finally
-            {
-                _throttle.Release();
-            }
+            await pace.WaitTurnAsync(cancellationToken).ConfigureAwait(false);
 
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             if (bearerToken is not null)
@@ -343,5 +499,60 @@ public sealed class GuideClient
             response.EnsureSuccessStatusCode();
             return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>Keeps requests to one service at least a set gap apart.</summary>
+    private sealed class Pacer
+    {
+        private readonly TimeSpan _gap;
+        private readonly SemaphoreSlim _lock = new(1, 1);
+        private DateTime _last = DateTime.MinValue;
+
+        public Pacer(TimeSpan gap) => _gap = gap;
+
+        public async Task WaitTurnAsync(CancellationToken cancellationToken)
+        {
+            await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var wait = _last + _gap - DateTime.UtcNow;
+                if (wait > TimeSpan.Zero)
+                {
+                    await Task.Delay(wait, cancellationToken).ConfigureAwait(false);
+                }
+
+                _last = DateTime.UtcNow;
+            }
+            finally
+            {
+                _lock.Release();
+            }
+        }
+    }
+
+    /// <summary>The cache as saved on disk.</summary>
+    internal sealed class CacheFile
+    {
+        public Dictionary<string, CachedGuide> Guides { get; set; } = [];
+
+        public Dictionary<string, CachedCollection> Collections { get; set; } = [];
+
+        public Dictionary<string, string?> TvmazeIds { get; set; } = [];
+    }
+
+    /// <summary>A saved episode guide and when it was fetched.</summary>
+    internal sealed class CachedGuide
+    {
+        public DateTime Fetched { get; set; }
+
+        public EpisodeGuide? Guide { get; set; }
+    }
+
+    /// <summary>A saved film collection and when it was fetched.</summary>
+    internal sealed class CachedCollection
+    {
+        public DateTime Fetched { get; set; }
+
+        public FilmCollection? Collection { get; set; }
     }
 }
