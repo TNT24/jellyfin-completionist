@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 # Each Jellyfin line gets its own last version number (.12 / .11). A Jellyfin 12 server can also
 # install 10.11 builds, so equal version numbers would leave it to pick between the two builds.
 $baseVersion = '1.3.1'
-$changelog = 'Checks are much quicker with a TMDb key: TMDb requests are no longer slowed to TVmaze'"'"'s pace, and up to 20 seasons come in one request. Episode lists are kept on disk, so a server restart no longer means looking every show up again.'
+$changelog = 'Checks are much quicker with a TMDb key: TMDb requests are no longer slowed to TVmaze''s pace, and up to 20 seasons come in one request. Episode lists are kept on disk, so a server restart no longer means looking every show up again.'
 $repo = 'TNT24/jellyfin-completionist'
 $project = Join-Path $PSScriptRoot 'Jellyfin.Plugin.Completionist'
 $tests = Join-Path $PSScriptRoot 'tests\Jellyfin.Plugin.Completionist.Tests'
