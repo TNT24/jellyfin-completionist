@@ -112,6 +112,7 @@ public sealed class GuideClient
         }
 
         EpisodeGuide? guide = null;
+        var tmdbFailed = false;
         if (useTmdb)
         {
             try
@@ -122,6 +123,7 @@ public sealed class GuideClient
             {
                 // A wrong key would fail every show the same way; fall back to TVmaze for the rest of the run.
                 TmdbKeyRejected = true;
+                tmdbFailed = true;
             }
         }
 
@@ -132,6 +134,13 @@ public sealed class GuideClient
             {
                 guide = await GetFromTvmazeAsync(tvmazeId, cancellationToken).ConfigureAwait(false);
             }
+        }
+
+        // If TMDb refused the key part-way, this came from TVmaze: cache it under the TVmaze key, so a later run
+        // with a working key doesn't take it for a TMDb guide.
+        if (tmdbFailed)
+        {
+            cacheKey = string.Join('|', ids.Tmdb, ids.Tvdb, ids.Imdb, "tvmaze");
         }
 
         _cache[cacheKey] = (DateTime.UtcNow, guide);
