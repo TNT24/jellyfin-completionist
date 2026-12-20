@@ -529,13 +529,8 @@ public sealed class CompletionistScanner
         var ids = series.Select(s => s.Id).ToHashSet();
 
         // Read-only, so only the basic columns are loaded; no images, user data or extra fields.
-        var episodes = _libraryManager.GetItemList(new InternalItemsQuery
-            {
-                IncludeItemTypes = [BaseItemKind.Episode],
-                IsVirtualItem = false,
-                Recursive = true,
-                DtoOptions = new DtoOptions(false) { EnableImages = false, EnableUserData = false },
-            })
+        // Limited to the selected libraries (when any are set), like the series above.
+        var episodes = GetItems(config, BaseItemKind.Episode, new DtoOptions(false) { EnableImages = false, EnableUserData = false })
             .OfType<Episode>()
             .Where(e => ids.Contains(e.SeriesId) && e.ParentIndexNumber is not null && e.IndexNumber is not null)
             .GroupBy(e => e.SeriesId)
