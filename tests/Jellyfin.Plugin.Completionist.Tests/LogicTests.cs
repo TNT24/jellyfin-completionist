@@ -650,3 +650,34 @@ public class WeeklySummaryTests
         Assert.Equal((0, 1, true), (kept[2].Seasons, kept[2].Items, kept[2].IsCollection));
     }
 }
+
+public class RetryAfterTests
+{
+    [Theory]
+    [InlineData(0, 0.5)]
+    [InlineData(3, 3)]
+    [InlineData(86400, 60)]
+    public void HeaderDeltaIsClamped(int seconds, double expected)
+    {
+        var header = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(seconds));
+
+        Assert.Equal(TimeSpan.FromSeconds(expected), RetryAfter.FromHeader(header));
+    }
+
+    [Fact]
+    public void HeaderWithoutDeltaGivesNothing()
+    {
+        Assert.Null(RetryAfter.FromHeader(null));
+        Assert.Null(RetryAfter.FromHeader(new System.Net.Http.Headers.RetryConditionHeaderValue(DateTimeOffset.UtcNow.AddMinutes(5))));
+    }
+
+    [Theory]
+    [InlineData(-5, 0.5)]
+    [InlineData(1.25, 1.25)]
+    [InlineData(1e300, 60)]
+    [InlineData(double.NaN, 0.5)]
+    public void BodySecondsAreClamped(double seconds, double expected)
+    {
+        Assert.Equal(TimeSpan.FromSeconds(expected), RetryAfter.FromSeconds(seconds));
+    }
+}

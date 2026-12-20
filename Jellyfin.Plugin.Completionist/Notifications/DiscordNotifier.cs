@@ -111,7 +111,7 @@ public sealed class DiscordNotifier
 
     private static async Task<TimeSpan> RetryAfterAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
-        if (response.Headers.RetryAfter?.Delta is TimeSpan header)
+        if (RetryAfter.FromHeader(response.Headers.RetryAfter) is TimeSpan header)
         {
             return header;
         }
@@ -121,7 +121,7 @@ public sealed class DiscordNotifier
             using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
             if (doc.RootElement.TryGetProperty("retry_after", out var seconds) && seconds.TryGetDouble(out var s))
             {
-                return TimeSpan.FromSeconds(Math.Clamp(s, 0.5, 60));
+                return RetryAfter.FromSeconds(s);
             }
         }
         catch (JsonException)

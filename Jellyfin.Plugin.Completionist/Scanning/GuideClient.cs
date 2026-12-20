@@ -530,7 +530,7 @@ public sealed class GuideClient
 
             if (response.StatusCode == HttpStatusCode.TooManyRequests && attempt < 3)
             {
-                await Task.Delay(response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
+                await Task.Delay(RetryAfter.FromHeader(response.Headers.RetryAfter) ?? TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
