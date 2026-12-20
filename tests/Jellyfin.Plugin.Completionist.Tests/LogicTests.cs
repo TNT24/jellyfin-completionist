@@ -362,6 +362,40 @@ public class GuideParsingTests
         Assert.Equal("42", back.TvmazeIds["imdb=tt1"]);
         Assert.Null(back.TvmazeIds["thetvdb=7"]);
     }
+
+    [Fact]
+    public void TvmazeMissesExpireAfterAWeek()
+    {
+        var now = new DateTime(2026, 12, 20, 0, 0, 0, DateTimeKind.Utc);
+        Assert.True(GuideClient.IsFreshMiss(now.AddDays(-6), now));
+        Assert.False(GuideClient.IsFreshMiss(now.AddDays(-7), now));
+        Assert.False(GuideClient.IsFreshMiss(now.AddDays(-30), now));
+
+        // Caches saved by older versions have no time for a miss; it is looked up again.
+        Assert.False(GuideClient.IsFreshMiss(null, now));
+    }
+
+    [Fact]
+    public void CacheFileWithoutMissTimesStillLoads()
+    {
+        const string Old = """{"Guides":{},"Collections":{},"TvmazeIds":{"imdb=tt1":"42","thetvdb=7":null}}""";
+
+        var file = System.Text.Json.JsonSerializer.Deserialize<GuideClient.CacheFile>(Old)!;
+
+        Assert.Null(file.TvmazeIds["thetvdb=7"]);
+        Assert.Empty(file.TvmazeMisses!);
+    }
+
+    [Fact]
+    public void TvmazeMissTimesSurviveARoundTrip()
+    {
+        var at = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        var file = new GuideClient.CacheFile { TvmazeIds = { ["thetvdb=7"] = null }, TvmazeMisses = new() { ["thetvdb=7"] = at } };
+
+        var back = System.Text.Json.JsonSerializer.Deserialize<GuideClient.CacheFile>(System.Text.Json.JsonSerializer.Serialize(file))!;
+
+        Assert.Equal(at, back.TvmazeMisses!["thetvdb=7"]);
+    }
 }
 
 public class FilmTests

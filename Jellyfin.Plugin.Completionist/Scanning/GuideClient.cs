@@ -50,6 +50,9 @@ public sealed class GuideClient
     private static readonly TimeSpan EndedCacheTime = TimeSpan.FromDays(7);
     private static readonly TimeSpan CollectionCacheTime = TimeSpan.FromDays(3);
 
+    // A show TVmaze didn't know may be added later, so a miss is looked up again after this long.
+    private static readonly TimeSpan TvmazeMissCacheTime = TimeSpan.FromDays(7);
+
     // TMDb asks for at most about 40 requests a second; TVmaze 20 per 10 seconds. Each gets its own pace, so a check
     // with a TMDb key isn't slowed to TVmaze's.
     private static readonly TimeSpan TmdbGap = TimeSpan.FromMilliseconds(50);
@@ -66,6 +69,7 @@ public sealed class GuideClient
     private readonly ConcurrentDictionary<string, (DateTime Fetched, EpisodeGuide? Guide)> _cache = new();
     private readonly ConcurrentDictionary<string, (DateTime Fetched, FilmCollection? Collection)> _collections = new();
     private readonly ConcurrentDictionary<string, string?> _tvmazeIds = new();
+    private readonly ConcurrentDictionary<string, DateTime> _tvmazeMisses = new();
     private readonly Pacer _tmdbPace = new(TmdbGap);
     private readonly Pacer _tvmazePace = new(TvmazeGap);
     private readonly object _diskLock = new();
@@ -164,6 +168,7 @@ public sealed class GuideClient
             _cache.Clear();
             _collections.Clear();
             _tvmazeIds.Clear();
+            _tvmazeMisses.Clear();
             _loaded = true;
             _dirty = false;
             try
@@ -198,6 +203,7 @@ public sealed class GuideClient
                 Collections = _collections.Where(kv => now - kv.Value.Fetched < CollectionCacheTime)
                     .ToDictionary(kv => kv.Key, kv => new CachedCollection { Fetched = kv.Value.Fetched, Collection = kv.Value.Collection }),
                 TvmazeIds = new Dictionary<string, string?>(_tvmazeIds),
+                TvmazeMisses = new Dictionary<string, DateTime>(_tvmazeMisses),
             };
 
             try
@@ -257,6 +263,12 @@ public sealed class GuideClient
                 foreach (var (key, id) in file.TvmazeIds)
                 {
                     _tvmazeIds.TryAdd(key, id);
+                }
+
+                // Caches saved by older versions have no times for misses, so those are looked up again.
+                foreach (var (key, fetched) in file.TvmazeMisses ?? [])
+                {
+                    _tvmazeMisses.TryAdd(key, fetched);
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
@@ -440,7 +452,8 @@ public sealed class GuideClient
 
         foreach (var lookup in lookups)
         {
-            if (!_tvmazeIds.TryGetValue(lookup, out var id))
+            if (!_tvmazeIds.TryGetValue(lookup, out var id)
+                || (id is null && !IsFreshMiss(_tvmazeMisses.TryGetValue(lookup, out var missed) ? missed : null, DateTime.UtcNow)))
             {
                 // The lookup answers with a redirect to the show, which the HTTP client follows.
                 var json = await GetJsonAsync("https://api.tvmaze.com/lookup/shows?" + lookup, null, cancellationToken).ConfigureAwait(false);
@@ -451,6 +464,15 @@ public sealed class GuideClient
                 }
 
                 _tvmazeIds[lookup] = id;
+                if (id is null)
+                {
+                    _tvmazeMisses[lookup] = DateTime.UtcNow;
+                }
+                else
+                {
+                    _tvmazeMisses.TryRemove(lookup, out _);
+                }
+
                 _dirty = true;
             }
 
@@ -462,6 +484,13 @@ public sealed class GuideClient
 
         return null;
     }
+
+    /// <summary>Whether a "TVmaze doesn't know this show" answer is recent enough to keep using.</summary>
+    /// <param name="missedAt">When the lookup came back empty; null if unknown (caches saved by older versions).</param>
+    /// <param name="now">The current time (UTC).</param>
+    /// <returns>True to keep the miss; false to look the show up again.</returns>
+    internal static bool IsFreshMiss(DateTime? missedAt, DateTime now)
+        => missedAt is DateTime at && now - at < TvmazeMissCacheTime;
 
     private async Task<EpisodeGuide?> GetFromTvmazeAsync(string tvmazeId, CancellationToken cancellationToken)
     {
@@ -538,6 +567,9 @@ public sealed class GuideClient
         public Dictionary<string, CachedCollection> Collections { get; set; } = [];
 
         public Dictionary<string, string?> TvmazeIds { get; set; } = [];
+
+        // When each lookup in TvmazeIds without an id was made. Missing in caches saved by older versions.
+        public Dictionary<string, DateTime>? TvmazeMisses { get; set; } = [];
     }
 
     /// <summary>A saved episode guide and when it was fetched.</summary>
