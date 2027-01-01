@@ -13,6 +13,7 @@ public sealed class WeeklySummary
 {
     private readonly ReportStore _store;
     private readonly DiscordNotifier _discord;
+    private readonly DiscordOutbox _outbox;
     private readonly ActivityLog _activity;
 
     /// <summary>
@@ -20,18 +21,20 @@ public sealed class WeeklySummary
     /// </summary>
     /// <param name="store">Report store.</param>
     /// <param name="discord">Discord notifier.</param>
+    /// <param name="outbox">Discord sender that retries, for the scheduled summary.</param>
     /// <param name="activity">Activity log.</param>
-    public WeeklySummary(ReportStore store, DiscordNotifier discord, ActivityLog activity)
+    public WeeklySummary(ReportStore store, DiscordNotifier discord, DiscordOutbox outbox, ActivityLog activity)
     {
         _store = store;
         _discord = discord;
+        _outbox = outbox;
         _activity = activity;
     }
 
     /// <summary>Sends the summary.</summary>
     /// <param name="force">Send even when the weekly summary is switched off (the settings page's button).</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>Why nothing was sent, or null when it was sent. Throws if Discord refuses it.</returns>
+    /// <returns>Why nothing was sent, or null when it was sent. When forced, throws if Discord refuses it.</returns>
     public async Task<string?> SendAsync(bool force, CancellationToken cancellationToken)
     {
         var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
@@ -50,7 +53,21 @@ public sealed class WeeklySummary
             return "There's nothing to summarise until the first check has run.";
         }
 
-        await _discord.SendAsync(config.DiscordWebhookUrl, [DiscordMessageBuilder.BuildWeeklySummary(report, DateTime.UtcNow, config.PublicServerUrl)], cancellationToken).ConfigureAwait(false);
+        var message = DiscordMessageBuilder.BuildWeeklySummary(report, DateTime.UtcNow, config.PublicServerUrl);
+        if (force)
+        {
+            // Someone is watching the page: show the error there instead of sending it later.
+            await _discord.SendAsync(config.DiscordWebhookUrl, [message], cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            var result = await _outbox.SendAsync(config.DiscordWebhookUrl, [DiscordOutbox.Wrap(message)], cancellationToken).ConfigureAwait(false);
+            if (result.Error is not null)
+            {
+                return result.Error.Message + (result.Waiting > 0 ? " It will be sent with the next check." : string.Empty);
+            }
+        }
+
         _activity.Info("Sent the weekly summary to Discord");
         return null;
     }

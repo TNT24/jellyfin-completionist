@@ -204,6 +204,22 @@ public static class DiscordMessageBuilder
             week.Append("\n• ").Append(Link(f.Name, baseUrl, f.ItemId)).Append(" (").Append(f.Count.ToString(CultureInfo.InvariantCulture)).Append(')');
         }
 
+        // Leaves out what the very first look at disc releases found.
+        var upgrades = report.Upgrades
+            .Where(u => report.DiscsFirstCheckedAt is DateTime first && u.DiscFirstSeen > first && u.DiscFirstSeen > since)
+            .ToList();
+        if (upgrades.Count > 0)
+        {
+            const int NameUpTo = 5;
+            week.Append("\n💿 **New Blu-ray upgrades:** ").Append(Plural(upgrades.Count, "film", "films"));
+            foreach (var u in upgrades.OrderBy(u => u.Name, StringComparer.OrdinalIgnoreCase).Take(NameUpTo))
+            {
+                week.Append("\n• ").Append(Link(Title(u.Name, u.Year), baseUrl, u.ItemId));
+            }
+
+            AppendMore(week, upgrades.Count - NameUpTo, "film", "films");
+        }
+
         var embeds = new List<JsonObject> { Embed("This week", week.ToString(), ColorResolved, string.Empty, null, null) };
 
         var shows = report.Series.Where(s => MissingEpisodeCount(s) > 0).ToList();

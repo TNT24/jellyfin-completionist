@@ -29,7 +29,7 @@ public sealed class CompletionistScanner
     private readonly ILibraryManager _libraryManager;
     private readonly GuideClient _guides;
     private readonly ReportStore _store;
-    private readonly DiscordNotifier _discord;
+    private readonly DiscordOutbox _discord;
     private readonly ActivityLog _activity;
     private readonly SemaphoreSlim _runLock = new(1, 1);
 
@@ -39,13 +39,13 @@ public sealed class CompletionistScanner
     /// <param name="libraryManager">Library manager.</param>
     /// <param name="guides">Guide client.</param>
     /// <param name="store">Report store.</param>
-    /// <param name="discord">Discord notifier.</param>
+    /// <param name="discord">Discord sender.</param>
     /// <param name="activity">Activity log.</param>
     public CompletionistScanner(
         ILibraryManager libraryManager,
         GuideClient guides,
         ReportStore store,
-        DiscordNotifier discord,
+        DiscordOutbox discord,
         ActivityLog activity)
     {
         _libraryManager = libraryManager;
@@ -81,7 +81,10 @@ public sealed class CompletionistScanner
             _guides.TmdbKeyRejected = false;
 
             var shows = config.CheckShows ? LoadShows(config) : null;
-            var films = config.CheckFilmCollections && hasTmdbKey ? LoadFilms(config) : null;
+            var checkDiscs = config.CheckUpgrades && hasTmdbKey;
+            var movies = config.CheckLowResolution || checkDiscs || (config.CheckFilmCollections && hasTmdbKey) ? LoadMovies(config) : [];
+            var films = config.CheckFilmCollections && hasTmdbKey ? LoadFilms(config, movies) : null;
+            var upgradable = checkDiscs || config.CheckLowResolution ? FindUpgradable(config, movies, checkDiscs) : null;
             if (config.CheckFilmCollections && !hasTmdbKey)
             {
                 _activity.Info("Film collections are skipped: they need a TMDb API key (see the settings)");
@@ -96,13 +99,20 @@ public sealed class CompletionistScanner
             };
 
             // One progress bar over both parts: one unit per show and per collection.
-            var total = Math.Max(1, report.SeriesChecked + report.CollectionsChecked);
+            // Films to look up a disc release for count too; they're usually cached.
+            var total = Math.Max(1, report.SeriesChecked + report.CollectionsChecked + (upgradable?.Count ?? 0));
             var showsFresh = shows is null
                 ? []
                 : await CheckShowsAsync(shows, config, previous, report, new Progress<int>(i => progress.Report(100.0 * i / total)), cancellationToken).ConfigureAwait(false);
             var filmsFresh = films is null
                 ? []
                 : await CheckFilmsAsync(films, config, previous, report, new Progress<int>(i => progress.Report(100.0 * (report.SeriesChecked + i) / total)), cancellationToken).ConfigureAwait(false);
+
+            if (upgradable is not null)
+            {
+                report.UnknownSourceCount = checkDiscs ? movies.Count(m => UpgradeFinder.SourceOf(m.Path) == VideoSource.Unknown) : 0;
+                await CheckUpgradesAsync(upgradable, checkDiscs, config, previous, report, new Progress<int>(i => progress.Report(100.0 * (report.SeriesChecked + report.CollectionsChecked + i) / total)), cancellationToken).ConfigureAwait(false);
+            }
 
             report.Series.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
             report.Collections.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
@@ -125,6 +135,11 @@ public sealed class CompletionistScanner
             if (films is not null)
             {
                 summary.Add($"{report.Collections.Sum(c => c.Films.Count)} missing films in {report.Collections.Count} collections");
+            }
+
+            if (upgradable is not null)
+            {
+                summary.Add($"{report.Upgrades.Count} films that could be upgraded");
             }
 
             _activity.Info(
@@ -323,7 +338,7 @@ public sealed class CompletionistScanner
             {
                 guide = await _guides.GetAsync(Ids(show), config.TmdbApiKey, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 // Keep last time's result, so a network blip doesn't make everything look found and then new again.
                 _activity.Warning($"{show.Name}: couldn't load the episode list ({ex.Message})");
@@ -373,7 +388,7 @@ public sealed class CompletionistScanner
             {
                 collection = await _guides.GetCollectionAsync(collectionId, config.TmdbApiKey, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 var keyRejected = ex is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized };
                 _activity.Warning(keyRejected
@@ -428,6 +443,75 @@ public sealed class CompletionistScanner
         }
 
         return checkedFresh;
+    }
+
+    private async Task CheckUpgradesAsync(List<FilmUpgrade> films, bool checkDiscs, PluginConfiguration config, ScanReport? previous, ScanReport report, IProgress<int> progress, CancellationToken cancellationToken)
+    {
+        var previousByKey = previous?.Upgrades.ToDictionary(u => u.Key) ?? [];
+        _activity.Info($"Checking {films.Count} web or low-resolution films for upgrades");
+
+        var failed = 0;
+        var keyRejected = false;
+        for (var i = 0; i < films.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            progress.Report(i);
+
+            var film = films[i];
+            var old = previousByKey.GetValueOrDefault(film.Key);
+            if (checkDiscs && film.TmdbId > 0)
+            {
+                // Kept from last time if TMDb can't be reached.
+                film.Disc = old?.Disc;
+                try
+                {
+                    if (!keyRejected)
+                    {
+                        film.Disc = await _guides.GetDiscReleaseAsync(film.TmdbId, config.TmdbApiKey, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    keyRejected = true;
+                    _activity.Warning("TMDb rejected the API key; films weren't checked for a Blu-ray release. Check the key in the settings.");
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // One warning is enough if TMDb is down.
+                    if (failed++ == 0)
+                    {
+                        _activity.Warning($"{film.Name}: couldn't load its release dates from TMDb ({ex.Message})");
+                    }
+                }
+            }
+
+            StampFirstSeen(film, old, report.ScannedAt);
+            if (film.Disc is not null || film.Resolution is not null)
+            {
+                report.Upgrades.Add(film);
+            }
+        }
+
+        if (failed > 1)
+        {
+            _activity.Warning($"Release dates couldn't be loaded for {failed} films in total");
+        }
+
+        // Turning a check on, or its first complete run, sets a fresh starting point, so its first finds aren't "new".
+        report.LowFirstCheckedAt = config.CheckLowResolution ? previous?.LowFirstCheckedAt ?? report.ScannedAt : null;
+        report.DiscsFirstCheckedAt = !checkDiscs ? null
+            : previous?.DiscsFirstCheckedAt ?? (failed == 0 && !keyRejected ? report.ScannedAt : null);
+        report.Upgrades.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Sets when a film's disc release and low resolution were first reported, from the last report if they were in it.</summary>
+    /// <param name="film">This check's result for the film.</param>
+    /// <param name="previous">Last check's result, if there was one.</param>
+    /// <param name="now">This check's time.</param>
+    internal static void StampFirstSeen(FilmUpgrade film, FilmUpgrade? previous, DateTime now)
+    {
+        film.DiscFirstSeen = film.Disc is null ? null : previous?.DiscFirstSeen ?? now;
+        film.LowFirstSeen = film.Resolution is null ? null : previous?.LowFirstSeen ?? now;
     }
 
     private static SeriesReport? Check(Series show, List<LocalEpisode> local, EpisodeGuide? guide, FinderOptions options, PluginConfiguration config, ScanReport report)
@@ -539,12 +623,74 @@ public sealed class CompletionistScanner
         return new ShowData(series, episodes, all.Count - series.Count);
     }
 
-    private FilmData LoadFilms(PluginConfiguration config)
+    // Read-only, so only provider ids are loaded on top of the basic columns.
+    private List<BaseItem> LoadMovies(PluginConfiguration config)
+        => GetItems(config, BaseItemKind.Movie, new DtoOptions(false) { Fields = [ItemFields.ProviderIds], EnableImages = false, EnableUserData = false });
+
+    private static int TmdbId(BaseItem movie)
+        => int.TryParse(movie.GetProviderId(MetadataProvider.Tmdb), NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) ? id : 0;
+
+    /// <summary>Finds films from the web and, if that's switched on, films below 1080p, going by the best copy of each.</summary>
+    private static List<FilmUpgrade> FindUpgradable(PluginConfiguration config, List<BaseItem> movies, bool checkDiscs)
     {
-        // Read-only, so only provider ids are loaded on top of the basic columns.
-        var movies = GetItems(config, BaseItemKind.Movie, new DtoOptions(false) { Fields = [ItemFields.ProviderIds], EnableImages = false, EnableUserData = false });
+        var ignored = config.IgnoredUpgrades.Select(f => f.Id).ToHashSet();
+        var films = new List<FilmUpgrade>();
+
+        // The same film can be in the library more than once; a better copy of any of them settles it.
+        foreach (var copies in movies.GroupBy(Key).Where(g => !ignored.Contains(g.Key)))
+        {
+            var web = checkDiscs && TmdbId(copies.First()) > 0 ? UpgradeFinder.FindWebCopy(copies.Select(m => m.Path)) : null;
+            var best = copies.MaxBy(m => (long)m.Width * m.Height)!;
+            var low = config.CheckLowResolution && copies.All(m => UpgradeFinder.LowResolution(m.Width, m.Height) is not null)
+                ? UpgradeFinder.LowResolution(best.Width, best.Height)
+                : null;
+            if (web is null && low is null)
+            {
+                continue;
+            }
+
+            // Other versions of one item (two files in a folder) aren't items in the list. Finding them takes a
+            // query per film, so only do it for films that look upgradable.
+            var versions = copies.SelectMany(m => m.GetMediaSources(false)).ToList();
+            if (web is not null && UpgradeFinder.FindWebCopy(versions.Select(v => v.Path).Append(web.Value.Path)) is null)
+            {
+                web = null;
+            }
+
+            if (low is not null && versions.Select(v => v.VideoStream).Any(v => v is { Width: > 0, Height: > 0 } && UpgradeFinder.LowResolution(v.Width.Value, v.Height.Value) is null))
+            {
+                low = null;
+            }
+
+            if (web is null && low is null)
+            {
+                continue;
+            }
+
+            var movie = web is null ? best : copies.First(m => m.Path == web.Value.Path);
+            films.Add(new FilmUpgrade
+            {
+                Key = copies.Key,
+                ItemId = movie.Id,
+                TmdbId = TmdbId(movie),
+                Name = movie.Name,
+                Year = movie.ProductionYear,
+                Source = web?.Source switch { VideoSource.WebRip => "WEBRip", VideoSource.WebDl => "WEB-DL", _ => null },
+                FileName = Path.GetFileName(movie.Path) ?? string.Empty,
+                Resolution = low,
+            });
+        }
+
+        return films;
+
+        static string Key(BaseItem movie)
+            => TmdbId(movie) is > 0 and var id ? id.ToString(CultureInfo.InvariantCulture) : movie.Id.ToString("N", CultureInfo.InvariantCulture);
+    }
+
+    private FilmData LoadFilms(PluginConfiguration config, List<BaseItem> movies)
+    {
         var owned = movies
-            .Select(m => int.TryParse(m.GetProviderId(MetadataProvider.Tmdb), NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) ? id : 0)
+            .Select(TmdbId)
             .Where(id => id > 0)
             .ToHashSet();
 
@@ -576,6 +722,8 @@ public sealed class CompletionistScanner
     {
         if (string.IsNullOrWhiteSpace(config.DiscordWebhookUrl))
         {
+            // Notifications are off, so don't surprise anyone with old messages when they come back on.
+            _discord.Clear();
             return;
         }
 
@@ -585,66 +733,43 @@ public sealed class CompletionistScanner
         var messages = firstScan
             ? DiscordMessageBuilder.BuildFirstScan(report)
             : DiscordMessageBuilder.BuildChanges(changes, filmChanges, stillResolved, config.PublicServerUrl);
-        await SendCompletedAsync(config, completed, cancellationToken).ConfigureAwait(false);
-        var nothingNew = messages.Count == 0 && completed.Count == 0;
-        if (messages.Count == 0 && completed.Count > 0)
+        var queue = completed.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).Select(c => CompletedMessage(config, c)).ToList();
+        queue.AddRange(messages.Select(m => DiscordOutbox.Wrap(m)));
+        var nothingNew = queue.Count == 0;
+        if (nothingNew && config.NotifyNothingNew && allowAllClear)
         {
+            // Not worth sending late.
+            queue.Add(DiscordOutbox.Wrap(DiscordMessageBuilder.BuildNothingNew(report), keep: false));
+        }
+
+        // Even with nothing to say, this sends what couldn't be sent last time.
+        var result = await _discord.SendAsync(config.DiscordWebhookUrl, queue, cancellationToken).ConfigureAwait(false);
+        if (result.Error is not null)
+        {
+            _activity.Error("Couldn't post to Discord" + (result.Waiting > 0 ? $"; {result.Waiting} {(result.Waiting == 1 ? "message" : "messages")} will be sent with the next check" : string.Empty), result.Error);
             return;
         }
 
-        if (nothingNew)
+        if (queue.Count > 0)
         {
-            if (!config.NotifyNothingNew || !allowAllClear)
-            {
-                return;
-            }
-
-            messages = [DiscordMessageBuilder.BuildNothingNew(report)];
-        }
-
-        try
-        {
-            await _discord.SendAsync(config.DiscordWebhookUrl, messages, cancellationToken).ConfigureAwait(false);
-            var told = changes.Count + filmChanges.Count + stillResolved.Count;
+            var told = completed.Count + changes.Count + filmChanges.Count + stillResolved.Count;
             _activity.Info(
                 firstScan ? "Sent the first-check summary to Discord"
                 : nothingNew ? "Told Discord nothing new is missing"
                 : $"Told Discord about {told} {(told == 1 ? "show or collection" : "shows and collections")}");
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _activity.Error("Couldn't post to Discord", ex);
-        }
     }
 
-    /// <summary>Posts one message per completed show or collection, with its poster.</summary>
-    private async Task SendCompletedAsync(PluginConfiguration config, List<ResolvedChange> completed, CancellationToken cancellationToken)
+    /// <summary>The message for a completed show or collection, with its poster.</summary>
+    private OutboxMessage CompletedMessage(PluginConfiguration config, ResolvedChange completed)
     {
-        var hasServerUrl = !string.IsNullOrWhiteSpace(config.PublicServerUrl);
-        foreach (var c in completed.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase))
-        {
-            try
-            {
-                // Without a public address Discord can't fetch the poster, so upload it from the server instead.
-                var poster = hasServerUrl ? null : FindPoster(c.ItemId);
-                if (poster is null)
-                {
-                    await _discord.SendAsync(config.DiscordWebhookUrl, [DiscordMessageBuilder.BuildCompleted(c, config.PublicServerUrl, null)], cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    var name = "poster" + Path.GetExtension(poster).ToLowerInvariant();
-                    var bytes = await File.ReadAllBytesAsync(poster, cancellationToken).ConfigureAwait(false);
-                    await _discord.SendWithImageAsync(config.DiscordWebhookUrl, DiscordMessageBuilder.BuildCompleted(c, string.Empty, name), bytes, name, cancellationToken).ConfigureAwait(false);
-                }
-
-                _activity.Info($"Told Discord {c.Name} is complete");
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _activity.Error($"Couldn't post to Discord that {c.Name} is complete", ex);
-            }
-        }
+        // Without a public address Discord can't fetch the poster, so upload it from the server instead.
+        var poster = string.IsNullOrWhiteSpace(config.PublicServerUrl) ? FindPoster(completed.ItemId) : null;
+        var name = poster is null ? null : "poster" + Path.GetExtension(poster).ToLowerInvariant();
+        var message = DiscordOutbox.Wrap(DiscordMessageBuilder.BuildCompleted(completed, config.PublicServerUrl, name));
+        message.ImagePath = poster;
+        message.ImageName = name;
+        return message;
     }
 
     /// <summary>The local poster file of a series or box set, if it has one small enough for Discord.</summary>

@@ -85,6 +85,7 @@
                     <div class="cp-tabs" role="tablist">
                         <button type="button" class="cp-tab cp-active" data-tab="shows" role="tab">TV shows <span id="CpShowsCount"></span></button>
                         <button type="button" class="cp-tab" data-tab="films" role="tab">Films <span id="CpFilmsCount"></span></button>
+                        <button type="button" class="cp-tab" data-tab="upgrades" role="tab">Upgrades <span id="CpUpgradesCount"></span></button>
                     </div>
 
                     <div class="cp-filters">
@@ -225,6 +226,20 @@
                             <input id="FilmGraceDays" type="number" min="0" max="730" is="emby-input" />
                             <div class="fieldDescription">TMDb's date is usually the cinema release. Films typically reach streaming and disc about 90 days later.</div>
                         </div>
+                        <div class="checkboxContainer checkboxContainer-withDescription">
+                            <label class="emby-checkbox-label">
+                                <input id="CheckUpgrades" type="checkbox" is="emby-checkbox" />
+                                <span>Find web films that are out on Blu-ray</span>
+                            </label>
+                            <div class="fieldDescription checkboxFieldDescription">Lists films whose file name says WEBRip or WEB-DL when TMDb has a disc release for them. Needs a TMDb key. New ones are in the weekly summary.</div>
+                        </div>
+                        <div class="checkboxContainer checkboxContainer-withDescription">
+                            <label class="emby-checkbox-label">
+                                <input id="CheckLowResolution" type="checkbox" is="emby-checkbox" />
+                                <span>Find films below 1080p</span>
+                            </label>
+                            <div class="fieldDescription checkboxFieldDescription">Uses the resolution Jellyfin has for the file, so it works whatever the file is called. No TMDb key needed. Shown on this page only.</div>
+                        </div>
                         <div class="inputContainer">
                             <label class="inputLabel inputLabelUnfocused" for="TmdbApiKey">TMDb API key or read access token</label>
                             <input id="TmdbApiKey" type="text" is="emby-input" autocomplete="off" />
@@ -270,7 +285,7 @@
                 var pluginId = 'aceeaf3d-1c56-410f-af3b-0f4f8fa40746';
                 var page = document.querySelector('#CompletionistConfigPage');
                 var textFields = ['DiscordWebhookUrl', 'PublicServerUrl', 'TmdbApiKey', 'GraceDays', 'FilmGraceDays'];
-                var boolFields = ['NotifyResolved', 'NotifyCompleted', 'NotifyNothingNew', 'WeeklySummary','CheckShows', 'ReportWholeSeasons', 'IncludeSpecials', 'CheckGapsWithoutGuide', 'CheckFilmCollections', 'CheckOnLibraryScan'];
+                var boolFields = ['NotifyResolved', 'NotifyCompleted', 'NotifyNothingNew', 'WeeklySummary','CheckShows', 'ReportWholeSeasons', 'IncludeSpecials', 'CheckGapsWithoutGuide', 'CheckFilmCollections', 'CheckUpgrades', 'CheckLowResolution', 'CheckOnLibraryScan'];
                 var NEW_DAYS = 7;
                 var report = null;
                 var config = null;
@@ -300,22 +315,30 @@
                 }
 
                 // New = first seen after the very first check, within the last week.
-                function isNew(firstSeen) {
+                function isNew(firstSeen, since) {
                     if (!report || !firstSeen) { return false; }
                     var t = new Date(firstSeen).getTime();
-                    return t > new Date(report.FirstScannedAt).getTime() && Date.now() - t < NEW_DAYS * 864e5;
+                    return t > new Date(since || report.FirstScannedAt).getTime() && Date.now() - t < NEW_DAYS * 864e5;
                 }
 
                 function stamps(item) {
+                    if (item.Key) { return [item.DiscFirstSeen, item.LowFirstSeen].filter(Boolean); }
                     return item.Films
                         ? item.Films.map(function (f) { return f.FirstSeen; })
                         : item.Seasons.map(function (s) { return s.FirstSeen; }).concat(item.Episodes.map(function (e) { return e.FirstSeen; }));
                 }
 
-                function hasNew(item) { return stamps(item).some(isNew); }
+                // Each kind of upgrade has its own first check; until that's done nothing counts as new.
+                function isNewUpgrade(u) {
+                    return (!!report.DiscsFirstCheckedAt && isNew(u.DiscFirstSeen, report.DiscsFirstCheckedAt)) ||
+                        (!!report.LowFirstCheckedAt && isNew(u.LowFirstSeen, report.LowFirstCheckedAt));
+                }
+
+                function hasNew(item) { return item.Key ? isNewUpgrade(item) : stamps(item).some(function (t) { return isNew(t); }); }
                 function newest(item) { return stamps(item).reduce(function (m, x) { return Math.max(m, new Date(x).getTime()); }, 0); }
 
                 function missingCount(item) {
+                    if (item.Key) { return 1; }
                     return item.Films
                         ? item.Films.length
                         : item.Episodes.length + item.Seasons.reduce(function (n, s) { return n + s.EpisodeCount; }, 0);
@@ -348,6 +371,7 @@
                         $('#CpStats').innerHTML = '';
                         $('#CpShowsCount').textContent = '';
                         $('#CpFilmsCount').textContent = '';
+                        $('#CpUpgradesCount').textContent = '';
                         $('#CpLastRun').innerHTML = running
                             ? '<span class="cp-ok">The first check is running…</span>'
                             : 'No check has run yet. Press <b>Check now</b>.';
@@ -356,15 +380,17 @@
                     var episodes = 0, seasons = 0, films = 0, fresh = 0;
                     report.Series.forEach(function (s) { episodes += s.Episodes.length; seasons += s.Seasons.length; });
                     report.Collections.forEach(function (c) { films += c.Films.length; });
-                    report.Series.concat(report.Collections).forEach(function (i) { fresh += stamps(i).filter(isNew).length; });
+                    report.Series.concat(report.Collections).forEach(function (i) { fresh += stamps(i).filter(function (t) { return isNew(t); }).length; });
                     function stat(n, label, cls) { return '<div class="cp-stat ' + (cls || '') + '"><b>' + n + '</b><span>' + label + '</span></div>'; }
                     $('#CpStats').innerHTML =
                         stat(episodes, 'missing episodes') +
                         stat(seasons, 'missing seasons') +
                         stat(films, 'missing films') +
-                        stat(fresh, 'new this week', 'cp-stat-new');
+                        stat(fresh, 'new this week', 'cp-stat-new') +
+                        stat(report.Upgrades.length, 'possible upgrades');
                     $('#CpShowsCount').textContent = '(' + report.Series.length + ')';
                     $('#CpFilmsCount').textContent = '(' + report.Collections.length + ')';
+                    $('#CpUpgradesCount').textContent = '(' + report.Upgrades.length + ')';
                     var checked = [plural(report.SeriesChecked, 'show', 'shows')];
                     if (report.CollectionsChecked) { checked.push(plural(report.CollectionsChecked, 'film collection', 'film collections')); }
                     $('#CpLastRun').innerHTML = 'Last checked ' + esc(new Date(report.ScannedAt).toLocaleString()) + ' · ' + checked.join(' and ') + ' checked' +
@@ -436,16 +462,37 @@
                         '</summary><div class="cp-item-body">' + body + '</div></details>';
                 }
 
+                function renderUpgrade(u) {
+                    var title = esc(u.Name) + (u.Year ? ' (' + u.Year + ')' : '');
+                    function tag(t) { return t ? '<span class="cp-tag cp-tag-src">' + esc(t) + '</span>' : ''; }
+                    var disc = u.Disc
+                        ? '<a class="cp-link" target="_blank" rel="noopener" href="https://www.themoviedb.org/movie/' + esc(u.TmdbId) + '/releases">' +
+                            (u.Disc.SaysBluRay ? 'Blu-ray' : 'disc') + ' ' + esc(new Date(u.Disc.Date).toLocaleDateString()) + (u.Disc.Country ? ' (' + esc(u.Disc.Country) + ')' : '') + '</a>'
+                        : '';
+                    return '<div class="cp-row">' + tag(u.Resolution) + tag(u.Source) +
+                        '<span class="cp-row-title"><a class="cp-link" style="font-size:1em;opacity:1" href="#/details?id=' + esc(u.ItemId) + '">' + title + '</a>' +
+                        (isNewUpgrade(u) ? ' <span class="cp-tag cp-tag-new">NEW</span>' : '') +
+                        '<div class="fieldDescription" style="overflow-wrap:anywhere">' + esc(u.FileName) + '</div></span>' +
+                        '<span class="cp-row-date">' + disc + '</span>' +
+                        '<button type="button" class="cp-row-btn cp-ignore-upgrade" data-id="' + esc(u.Key) + '" data-name="' + esc(u.Name).replace(/"/g, '&quot;') + '">Ignore</button></div>';
+                }
+
+                function upgradesNote() {
+                    return '<div class="fieldDescription" style="margin:.5em 0">Films below 1080p, and web copies of films TMDb lists a disc release for. "Disc" means TMDb doesn\'t say whether it\'s a Blu-ray or a DVD.' +
+                        (report.UnknownSourceCount ? ' ' + plural(report.UnknownSourceCount, 'film\'s file name doesn\'t', 'films\' file names don\'t') + ' say where it came from, so only the resolution was checked.' : '') + '</div>';
+                }
+
                 function renderList() {
                     var list = $('#CpList');
                     page.querySelectorAll('.cp-tab').forEach(function (t) { t.classList.toggle('cp-active', t.getAttribute('data-tab') === tab); });
                     $('#CpProblemsBox').hidden = tab !== 'shows' || !report || !report.Problems.length;
                     if (!report) { list.innerHTML = ''; return; }
 
-                    var all = tab === 'shows' ? report.Series : report.Collections;
+                    var all = tab === 'shows' ? report.Series : tab === 'films' ? report.Collections : report.Upgrades;
                     var items = filtered(all);
                     if (items.length) {
-                        list.innerHTML = items.map(tab === 'shows' ? renderShow : renderCollection).join('');
+                        list.innerHTML = (tab === 'upgrades' ? upgradesNote() : '') +
+                            items.map(tab === 'shows' ? renderShow : tab === 'films' ? renderCollection : renderUpgrade).join('');
                         return;
                     }
 
@@ -455,6 +502,11 @@
                     } else if (tab === 'shows') {
                         empty = config && !config.CheckShows ? 'TV shows aren\'t being checked. Turn them on in the settings below.'
                             : '🎉 Nothing missing. Every show is complete up to its latest aired episode.';
+                    } else if (tab === 'upgrades') {
+                        var discs = config && config.CheckUpgrades;
+                        empty = config && !discs && !config.CheckLowResolution ? 'Films aren\'t being checked for upgrades. Turn that on in the settings below.'
+                            : !report.DiscsFirstCheckedAt && !report.LowFirstCheckedAt ? 'Not checked yet. Press Check now.'
+                            : 'No upgrades found.' + (discs && !config.TmdbApiKey ? ' Add a TMDb API key in the settings below to find web films that are out on Blu-ray.' : '');
                     } else {
                         empty = config && !config.CheckFilmCollections ? 'Film collections aren\'t being checked. Turn them on in the settings below.'
                             : config && !config.TmdbApiKey ? 'Film collections need a TMDb API key. Add one in the settings below, then press Check now.'
@@ -481,11 +533,13 @@
                     var shows = config.IgnoredSeriesIds || [];
                     var collections = config.IgnoredCollections || [];
                     var films = config.IgnoredFilms || [];
-                    var count = shows.length + collections.length + films.length;
+                    var upgrades = config.IgnoredUpgrades || [];
+                    var count = shows.length + collections.length + films.length + upgrades.length;
                     $('#CpIgnoredBox').hidden = !count;
                     $('#CpIgnoredCount').textContent = '(' + count + ')';
                     var html = collections.map(function (c) { return ignoredRow('🎬 ' + esc(c.Name), 'Collection', c.Id); }).join('') +
-                        films.map(function (f) { return ignoredRow('🎞️ ' + esc(f.Name), 'Film', f.Id); }).join('');
+                        films.map(function (f) { return ignoredRow('🎞️ ' + esc(f.Name), 'Film', f.Id); }).join('') +
+                        upgrades.map(function (f) { return ignoredRow('💿 ' + esc(f.Name) + ' (upgrade)', 'Upgrade', f.Id); }).join('');
                     $('#CpIgnored').innerHTML = html;
                     if (!shows.length) { return; }
                     ApiClient.getJSON(ApiClient.getUrl('Items', { Ids: shows.join(','), Fields: 'ProductionYear' })).then(function (r) {
@@ -500,7 +554,7 @@
                 function loadReport() {
                     return ApiClient.getJSON(ApiClient.getUrl('Completionist/Report')).then(function (r) {
                         report = r.Report;
-                        if (report) { report.Collections = report.Collections || []; }
+                        if (report) { report.Collections = report.Collections || []; report.Upgrades = report.Upgrades || []; }
                         renderStats(r.IsRunning);
                         renderList();
                         renderProblems();
@@ -676,12 +730,13 @@
                 $('#CpOnlyNew').addEventListener('change', renderList);
 
                 $('#CpList').addEventListener('click', function (e) {
-                    var btn = e.target.closest('.cp-ignore-show, .cp-ignore-collection, .cp-ignore-film');
+                    var btn = e.target.closest('.cp-ignore-show, .cp-ignore-collection, .cp-ignore-film, .cp-ignore-upgrade');
                     if (!btn) { return; }
                     var id = btn.getAttribute('data-id');
                     var name = btn.getAttribute('data-name');
                     var request = btn.classList.contains('cp-ignore-show') ? postNoContent('Completionist/Ignore/' + id)
                         : btn.classList.contains('cp-ignore-collection') ? postNoContent('Completionist/IgnoreCollection/' + encodeURIComponent(id), { name: name })
+                        : btn.classList.contains('cp-ignore-upgrade') ? postNoContent('Completionist/IgnoreUpgrade/' + id, { name: name })
                         : postNoContent('Completionist/IgnoreFilm/' + encodeURIComponent(btn.getAttribute('data-collection')) + '/' + id, { name: name });
                     request.then(function () {
                         return Promise.all([reloadConfig(), loadReport()]);

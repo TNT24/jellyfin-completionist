@@ -50,6 +50,10 @@ public sealed class GuideClient
     private static readonly TimeSpan EndedCacheTime = TimeSpan.FromDays(7);
     private static readonly TimeSpan CollectionCacheTime = TimeSpan.FromDays(3);
 
+    // A disc release stays released; a film without one may get one, so that's looked up again sooner.
+    private static readonly TimeSpan DiscCacheTime = TimeSpan.FromDays(90);
+    private static readonly TimeSpan NoDiscCacheTime = TimeSpan.FromDays(7);
+
     // A show TVmaze didn't know may be added later, so a miss is looked up again after this long.
     private static readonly TimeSpan TvmazeMissCacheTime = TimeSpan.FromDays(7);
 
@@ -68,6 +72,7 @@ public sealed class GuideClient
     private readonly string _cachePath;
     private readonly ConcurrentDictionary<string, (DateTime Fetched, EpisodeGuide? Guide)> _cache = new();
     private readonly ConcurrentDictionary<string, (DateTime Fetched, FilmCollection? Collection)> _collections = new();
+    private readonly ConcurrentDictionary<int, CachedDisc> _discs = new();
     private readonly ConcurrentDictionary<string, string?> _tvmazeIds = new();
     private readonly ConcurrentDictionary<string, DateTime> _tvmazeMisses = new();
     private readonly Pacer _tmdbPace = new(TmdbGap);
@@ -169,6 +174,31 @@ public sealed class GuideClient
         return collection;
     }
 
+    /// <summary>Gets a film's Blu-ray (or unspecified disc) release from TMDb.</summary>
+    /// <param name="filmId">TMDb movie id.</param>
+    /// <param name="tmdbApiKey">TMDb API key or read access token.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The release, or null if TMDb lists none so far.</returns>
+    public async Task<DiscRelease?> GetDiscReleaseAsync(int filmId, string tmdbApiKey, CancellationToken cancellationToken)
+    {
+        EnsureLoaded();
+        var now = DateTime.UtcNow;
+        if (_discs.TryGetValue(filmId, out var cached) && IsFresh(cached, now))
+        {
+            return cached.Release;
+        }
+
+        var (url, token) = TmdbUrl($"movie/{filmId.ToString(CultureInfo.InvariantCulture)}/release_dates", tmdbApiKey.Trim());
+        var json = await GetJsonAsync(url, token, cancellationToken).ConfigureAwait(false);
+        var release = json is null ? null : UpgradeFinder.ParseDiscRelease(json, now);
+        _discs[filmId] = new CachedDisc { Fetched = now, Release = release };
+        _dirty = true;
+        return release;
+    }
+
+    private static bool IsFresh(CachedDisc disc, DateTime now)
+        => now - disc.Fetched < (disc.Release is null ? NoDiscCacheTime : DiscCacheTime);
+
     /// <summary>Forgets cached episode lists and collections, so the next check fetches everything again.</summary>
     public void ClearCache()
     {
@@ -176,6 +206,7 @@ public sealed class GuideClient
         {
             _cache.Clear();
             _collections.Clear();
+            _discs.Clear();
             _tvmazeIds.Clear();
             _tvmazeMisses.Clear();
             _loaded = true;
@@ -211,6 +242,7 @@ public sealed class GuideClient
                     .ToDictionary(kv => kv.Key, kv => new CachedGuide { Fetched = kv.Value.Fetched, Guide = kv.Value.Guide }),
                 Collections = _collections.Where(kv => now - kv.Value.Fetched < CollectionCacheTime)
                     .ToDictionary(kv => kv.Key, kv => new CachedCollection { Fetched = kv.Value.Fetched, Collection = kv.Value.Collection }),
+                Discs = _discs.Where(kv => IsFresh(kv.Value, now)).ToDictionary(kv => kv.Key, kv => kv.Value),
                 TvmazeIds = new Dictionary<string, string?>(_tvmazeIds),
                 TvmazeMisses = new Dictionary<string, DateTime>(_tvmazeMisses),
             };
@@ -267,6 +299,11 @@ public sealed class GuideClient
                 foreach (var (key, c) in file.Collections)
                 {
                     _collections.TryAdd(key, (c.Fetched, c.Collection));
+                }
+
+                foreach (var (key, d) in file.Discs ?? [])
+                {
+                    _discs.TryAdd(key, d);
                 }
 
                 foreach (var (key, id) in file.TvmazeIds)
@@ -575,6 +612,9 @@ public sealed class GuideClient
 
         public Dictionary<string, CachedCollection> Collections { get; set; } = [];
 
+        // Missing in caches saved by older versions.
+        public Dictionary<int, CachedDisc>? Discs { get; set; } = [];
+
         public Dictionary<string, string?> TvmazeIds { get; set; } = [];
 
         // When each lookup in TvmazeIds without an id was made. Missing in caches saved by older versions.
@@ -587,6 +627,14 @@ public sealed class GuideClient
         public DateTime Fetched { get; set; }
 
         public EpisodeGuide? Guide { get; set; }
+    }
+
+    /// <summary>A film's saved disc release (null if it had none) and when it was fetched.</summary>
+    internal sealed class CachedDisc
+    {
+        public DateTime Fetched { get; set; }
+
+        public DiscRelease? Release { get; set; }
     }
 
     /// <summary>A saved film collection and when it was fetched.</summary>

@@ -222,8 +222,27 @@ public class CompletionistController : ControllerBase
         return NoContent();
     }
 
+    /// <summary>Stops listing a film as a possible upgrade.</summary>
+    /// <param name="key">The film's key: its TMDb id, or its Jellyfin id if it has none.</param>
+    /// <param name="name">Name to show in the ignored list.</param>
+    /// <returns>No content.</returns>
+    [HttpPost("IgnoreUpgrade/{key}")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    public ActionResult IgnoreUpgrade([FromRoute] string key, [FromQuery] string? name)
+    {
+        var plugin = Plugin.Instance;
+        if (plugin is not null && !plugin.Configuration.IgnoredUpgrades.Any(f => f.Id == key))
+        {
+            plugin.Configuration.IgnoredUpgrades = [.. plugin.Configuration.IgnoredUpgrades, new IgnoredItem { Id = key, Name = name ?? key }];
+            plugin.SaveConfiguration();
+        }
+
+        _store.RemoveUpgrade(key);
+        return NoContent();
+    }
+
     /// <summary>Reports a film collection or film again from the next check on.</summary>
-    /// <param name="kind">"Collection" or "Film".</param>
+    /// <param name="kind">"Collection", "Film" or "Upgrade".</param>
     /// <param name="id">TMDb id.</param>
     /// <returns>No content.</returns>
     [HttpPost("UnignoreTmdb/{kind}/{id}")]
@@ -237,6 +256,10 @@ public class CompletionistController : ControllerBase
             {
                 plugin.Configuration.IgnoredCollections = plugin.Configuration.IgnoredCollections.Where(c => c.Id != id).ToArray();
             }
+            else if (kind == "Upgrade")
+            {
+                plugin.Configuration.IgnoredUpgrades = plugin.Configuration.IgnoredUpgrades.Where(f => f.Id != id).ToArray();
+            }
             else
             {
                 plugin.Configuration.IgnoredFilms = plugin.Configuration.IgnoredFilms.Where(f => f.Id != id).ToArray();
@@ -249,11 +272,13 @@ public class CompletionistController : ControllerBase
     }
 
     /// <summary>Forgets the report, so the next check starts fresh (and sends a summary instead of "new" items).</summary>
+    /// <param name="outbox">Discord messages still waiting to be sent, which are dropped.</param>
     /// <returns>No content.</returns>
     [HttpPost("Reset")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
-    public ActionResult Reset()
+    public ActionResult Reset([FromServices] DiscordOutbox outbox)
     {
+        outbox.Clear();
         _store.Clear();
         _guides.ClearCache();
         _activity.Info("Report cleared; the next check starts fresh");

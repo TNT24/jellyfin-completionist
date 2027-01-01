@@ -106,6 +106,43 @@ public sealed class CollectionReport
     public string? Note { get; set; }
 }
 
+/// <summary>A film that could be had in better quality: a web copy that's out on disc, one below 1080p, or both.</summary>
+public sealed class FilmUpgrade
+{
+    /// <summary>Gets or sets what the film is ignored by: its TMDb id, or its Jellyfin id if it has none.</summary>
+    public string Key { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the Jellyfin item id.</summary>
+    public Guid ItemId { get; set; }
+
+    /// <summary>Gets or sets the TMDb movie id (0 if unknown).</summary>
+    public int TmdbId { get; set; }
+
+    /// <summary>Gets or sets the title.</summary>
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the release year.</summary>
+    public int? Year { get; set; }
+
+    /// <summary>Gets or sets the file's source if it's from the web: "WEBRip" or "WEB-DL".</summary>
+    public string? Source { get; set; }
+
+    /// <summary>Gets or sets the file's name.</summary>
+    public string FileName { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the resolution if it's below 1080p: "720p" or "SD".</summary>
+    public string? Resolution { get; set; }
+
+    /// <summary>Gets or sets when it was first reported as below 1080p (UTC).</summary>
+    public DateTime? LowFirstSeen { get; set; }
+
+    /// <summary>Gets or sets the disc release, if TMDb lists one.</summary>
+    public DiscRelease? Disc { get; set; }
+
+    /// <summary>Gets or sets when the disc release was first reported (UTC).</summary>
+    public DateTime? DiscFirstSeen { get; set; }
+}
+
 /// <summary>A series that couldn't be checked.</summary>
 public sealed class SeriesProblem
 {
@@ -145,6 +182,18 @@ public sealed class ScanReport
 
     /// <summary>Gets or sets the film collections with something missing.</summary>
     public List<CollectionReport> Collections { get; set; } = [];
+
+    /// <summary>Gets or sets the films that could be had in better quality.</summary>
+    public List<FilmUpgrade> Upgrades { get; set; } = [];
+
+    /// <summary>Gets or sets when disc releases were first fully checked (UTC). Only ones first seen later count as new.</summary>
+    public DateTime? DiscsFirstCheckedAt { get; set; }
+
+    /// <summary>Gets or sets when resolutions were first checked (UTC). Only films first seen later count as new.</summary>
+    public DateTime? LowFirstCheckedAt { get; set; }
+
+    /// <summary>Gets or sets how many films' names don't say where they came from.</summary>
+    public int UnknownSourceCount { get; set; }
 
     /// <summary>Gets or sets what turned up in recent checks, kept for the weekly summary.</summary>
     public List<FilledEntry> Filled { get; set; } = [];
@@ -262,6 +311,19 @@ public sealed class ReportStore
             }
 
             Save();
+        }
+    }
+
+    /// <summary>Removes a film from the possible upgrades (after it's ignored) and writes the report to disk.</summary>
+    /// <param name="key">The film's key.</param>
+    public void RemoveUpgrade(string key)
+    {
+        lock (_lock)
+        {
+            if (Load()?.Upgrades.RemoveAll(u => u.Key == key) > 0)
+            {
+                Save();
+            }
         }
     }
 

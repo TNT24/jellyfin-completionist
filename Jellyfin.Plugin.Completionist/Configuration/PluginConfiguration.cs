@@ -93,6 +93,18 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>Gets or sets single films the user chose to ignore.</summary>
     public IgnoredItem[] IgnoredFilms { get; set; } = [];
 
+    /// <summary>
+    /// Gets or sets a value indicating whether films that came from the web are checked for a Blu-ray release.
+    /// Needs <see cref="TmdbApiKey"/>.
+    /// </summary>
+    public bool CheckUpgrades { get; set; } = true;
+
+    /// <summary>Gets or sets a value indicating whether films below 1080p are listed as possible upgrades.</summary>
+    public bool CheckLowResolution { get; set; } = true;
+
+    /// <summary>Gets or sets films the user is happy with as they are. The id is TMDb's, or Jellyfin's for films without one.</summary>
+    public IgnoredItem[] IgnoredUpgrades { get; set; } = [];
+
     /// <summary>Gets or sets a value indicating whether a check runs after each library scan.</summary>
     public bool CheckOnLibraryScan { get; set; } = true;
 }
