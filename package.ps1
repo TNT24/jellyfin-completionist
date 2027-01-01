@@ -6,8 +6,8 @@ $ErrorActionPreference = 'Stop'
 
 # Each Jellyfin line gets its own last version number (.12 / .11). A Jellyfin 12 server can also
 # install 10.11 builds, so equal version numbers would leave it to pick between the two builds.
-$baseVersion = '1.3.2'
-$changelog = 'Checks only load episodes from the libraries you selected. Shows TVmaze did not know are looked up again after a week. Discord, TMDb and TVmaze can no longer make a check wait longer than a minute before trying again.'
+$baseVersion = '1.4.0'
+$changelog = 'New Upgrades tab: films from the web (WEBRip, WEB-DL) that are out on Blu-ray, and films below 1080p, each with an Ignore button. New Blu-ray upgrades are in the weekly summary. Discord messages that could not be sent are kept and sent with the next check. A timeout at TMDb, TVmaze or Discord no longer stops a check.'
 $repo = 'TNT24/jellyfin-completionist'
 $project = Join-Path $PSScriptRoot 'Jellyfin.Plugin.Completionist'
 $tests = Join-Path $PSScriptRoot 'tests\Jellyfin.Plugin.Completionist.Tests'
